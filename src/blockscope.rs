@@ -16,8 +16,10 @@ use std::sync::Arc;
 use blockscope_core::{DecodeLimits, LitematicFile, LitematicLimits};
 use blockscope_material::{AssetSource, MaterialSet, MaterialSnapshot};
 use blockscope_mesh::{
-    BlockCatalog, ColorBlockCatalog, Mesh, MeshBuildOptions, MeshLimits, ResolvedBlock,
-    build_mesh_parallel_with_options,
+    BlockCatalog, ColorBlockCatalog, MeshLimits, ResolvedBlock, build_mesh_streaming,
+};
+use blockscope_render::{
+    Background, LightingProfile, RenderBackend, RenderOptions, StreamingRenderer,
 };
 use blockscope_scene::{
     BlockStateKey, Bounds as SceneBounds, PackedIndices, Region, Scene, SceneMetadata,
@@ -26,8 +28,8 @@ use rayon::prelude::*;
 
 use crate::error::{Error, Result};
 use crate::kitty;
-use crate::raster::{BlockscopePicture, Layout, Panel, Picture, Segment, Theme, encode_png, fits};
-use crate::render::Bounds;
+use crate::raster::{Canvas, Layout, Panel, Picture, Segment, Theme, encode_png, fits};
+use crate::render::{Bounds, Camera};
 use crate::terminal::Output;
 use crate::{
     ADDED_COLOR, ADDED_TEXT, CAPTION_TEXT, CHANGED_COLOR, Invocation, REMOVED_COLOR, REMOVED_TEXT,
@@ -567,15 +569,54 @@ fn mesh_limits() -> MeshLimits {
     }
 }
 
-fn build_mesh(scene: &Scene, catalog: &(impl BlockCatalog + Sync)) -> Result<Mesh> {
-    build_mesh_parallel_with_options(
-        scene,
-        catalog,
-        &mesh_limits(),
-        0,
-        MeshBuildOptions::default(),
-    )
-    .map_err(|error| Error::message(format!("the build could not be meshed: {error}")))
+/// A framed scene whose mesh pages are built only at the final panel size.
+pub(crate) struct BlockscopePicture {
+    scene: Scene,
+    catalog: TintCatalog,
+}
+
+impl BlockscopePicture {
+    pub(crate) fn render(&self, camera: &Camera, width: u32, height: u32) -> Result<Canvas> {
+        let options = RenderOptions {
+            width,
+            height,
+            yaw: camera.yaw_deg,
+            elevation: camera.pitch_deg,
+            background: Background::Transparent,
+            lighting: LightingProfile::SimpleAoV1,
+            // The terminal canvas is already at the terminal's pixel size.
+            supersample: 1,
+            threads: 0,
+            backend: RenderBackend::Cpu,
+            padding: (16.0 / camera.zoom.max(0.01)).clamp(0.0, width.min(height) as f32 * 0.45),
+            ..Default::default()
+        };
+        let textures = match &self.catalog.base {
+            BaseCatalog::Textured(pack) => Some(pack.textures()),
+            BaseCatalog::Flat(_) => None,
+        };
+        let render_error = |error| Error::message(format!("litematic render failed: {error}"));
+        let mut renderer =
+            StreamingRenderer::new(&self.scene, &options, textures).map_err(render_error)?;
+        // The sink cannot break the builder loop. Preserve the first rendering
+        // error and stop submitting pages if the renderer fails.
+        let mut rendered = Ok(());
+        let built = build_mesh_streaming(
+            &self.scene,
+            &self.catalog,
+            &mesh_limits(),
+            options.threads,
+            |pages| {
+                if rendered.is_ok() {
+                    rendered = renderer.render_pages(pages);
+                }
+            },
+        );
+        rendered.map_err(render_error)?;
+        built.map_err(|error| Error::message(format!("the build could not be meshed: {error}")))?;
+        let output = renderer.finish().map_err(render_error)?;
+        Canvas::from_rgba(output.width, output.height, output.rgba)
+    }
 }
 
 fn air_region(name: &str, origin: [i64; 3]) -> Region {
@@ -871,47 +912,25 @@ fn render_scene(
         None => BaseCatalog::Flat(flat_catalog(&before, &after)?),
     };
 
-    let before_picture = before
-        .map(|scene| -> Result<BlockscopePicture> {
-            let scene = framed(scene, frame);
-            let mesh = build_mesh(&scene, &catalog)?;
-            Ok(BlockscopePicture {
-                scene,
-                mesh,
-                textures: pack.map(|pack| pack.textures().clone()),
-            })
-        })
-        .transpose()?;
-    let after_picture = after
-        .map(|scene| -> Result<BlockscopePicture> {
-            let scene = framed(scene, frame);
-            let mesh = build_mesh(&scene, &catalog)?;
-            Ok(BlockscopePicture {
-                scene,
-                mesh,
-                textures: pack.map(|pack| pack.textures().clone()),
-            })
-        })
-        .transpose()?;
-
-    let changes_picture = match changes {
-        Some(changes) if !changes.is_empty() => {
-            let mut tinted = TintCatalog {
-                base: catalog,
-                overrides: HashMap::new(),
-            };
-            change_scene(changes, frame, &mut tinted)?
-                .map(|scene| -> Result<BlockscopePicture> {
-                    let mesh = build_mesh(&scene, &tinted)?;
-                    Ok(BlockscopePicture {
-                        scene,
-                        mesh,
-                        textures: pack.map(|pack| pack.textures().clone()),
-                    })
-                })
-                .transpose()?
-        }
-        _ => None,
+    let panel_catalog = || TintCatalog {
+        base: catalog.clone(),
+        overrides: HashMap::new(),
+    };
+    let picture = |scene| BlockscopePicture {
+        scene: framed(scene, frame),
+        catalog: panel_catalog(),
+    };
+    let before_picture = before.map(picture);
+    let after_picture = after.map(picture);
+    let changes = changes.filter(|changes| !changes.is_empty());
+    let changes_picture = if let Some(changes) = changes
+        && fits(output.screen.columns * output.screen.cell_px.0, 3)
+    {
+        let mut catalog = panel_catalog();
+        change_scene(changes, frame, &mut catalog)?
+            .map(|scene| BlockscopePicture { scene, catalog })
+    } else {
+        None
     };
 
     let (before_name, after_name) = invocation.labels();
@@ -923,7 +942,7 @@ fn render_scene(
                 CAPTION_TEXT,
                 Picture::Blockscope(before),
             ));
-            let note = if changes_picture.is_some() {
+            let note = if changes.is_some() {
                 ""
             } else {
                 "  (no changes)"
@@ -933,9 +952,7 @@ fn render_scene(
                 CAPTION_TEXT,
                 Picture::Blockscope(after),
             ));
-            if let Some(changes) = &changes_picture
-                && fits(output.screen.columns * output.screen.cell_px.0, 3)
-            {
+            if let Some(changes) = &changes_picture {
                 panels.push(Panel::legend(change_legend(), Picture::Blockscope(changes)));
             }
         }
