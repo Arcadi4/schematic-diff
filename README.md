@@ -90,7 +90,7 @@ Should print `schematic-diff` and `build.litematic: diff: schematic`.
 --zoom=<factor>     Larger zooms in                    [default: 1.0]
 --pack=<file.zip>   Draw with a resource pack's models and textures
 --kitty             Enforce image rendering even if the terminal is unrecognised
---no-kitty          Never render images, text summary only
+--no-kitty          Disable terminal images without disabling --output
 --output=<file>     Also write the composited image as a PNG
 -h, --help          Show this help
 -V, --version       Show the version
