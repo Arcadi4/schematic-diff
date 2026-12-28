@@ -214,30 +214,84 @@ fn load(path: &Path) -> Result<Scene> {
 }
 
 /// Palette indices are stored y-major, then z, then x, matching litematic.
-fn block_at(scene: &Scene, position: [i64; 3]) -> Option<&BlockStateKey> {
-    for region in scene.regions.iter().rev() {
-        let local = [
-            position[0] - region.origin[0],
-            position[1] - region.origin[1],
-            position[2] - region.origin[2],
-        ];
-        if local
-            .iter()
-            .zip(region.size)
-            .any(|(value, size)| *value < 0 || *value >= i64::from(size))
-        {
+struct DiffRegion<'a> {
+    origin: [i64; 3],
+    region: &'a Region,
+    ids: Vec<usize>,
+}
+
+impl DiffRegion<'_> {
+    fn row(&self, x: i64, y: i64, z: i64) -> impl Fn(u64) -> usize + '_ {
+        let [width, _, depth] = self.region.size.map(u64::from);
+        let start = ((y - self.origin[1]) as u64 * depth + (z - self.origin[2]) as u64) * width
+            + (x - self.origin[0]) as u64;
+        move |dx| self.ids[self.region.states.get(start + dx) as usize]
+    }
+}
+
+// Subdivide only where coverage changes. The active region indices retain
+// file order, so the last covering region wins even if its state is air.
+fn sweep(
+    regions: &[DiffRegion<'_>],
+    indices: impl Iterator<Item = usize>,
+    axis: usize,
+    mut visit: impl FnMut(std::ops::Range<i64>, &std::collections::BTreeSet<usize>),
+) {
+    let mut events = Vec::new();
+    for i in indices {
+        let start = regions[i].origin[axis];
+        let end = start + i64::from(regions[i].region.size[axis]);
+        if start == end {
             continue;
         }
-        let size_x = u64::from(region.size[0]);
-        let size_z = u64::from(region.size[2]);
-        let index = local[1] as u64 * size_x * size_z + local[2] as u64 * size_x + local[0] as u64;
-        let Some(state) = region.palette.get(region.states.get(index) as usize) else {
-            continue;
-        };
-        // A later region wins even when it stores air.
-        return (!state.is_air()).then_some(state);
+        events.push((start, i, true));
+        events.push((end, i, false));
     }
-    None
+    events.sort_unstable();
+    let mut active = std::collections::BTreeSet::new();
+    let mut previous = 0;
+    for (at, i, entering) in events {
+        if previous < at && !active.is_empty() {
+            visit(previous..at, &active);
+        }
+        if entering {
+            active.insert(i);
+        } else {
+            active.remove(&i);
+        }
+        previous = at;
+    }
+}
+
+fn record_change(
+    changes: &mut Changes,
+    states: &[Arc<BlockStateKey>],
+    pos: (i32, i32, i32),
+    a: usize,
+    b: usize,
+) {
+    if a == 0 && b == 0 {
+        return;
+    }
+    changes.non_air += 1;
+    if a == b {
+        changes.aligned += 1;
+        return;
+    }
+    match (a, b) {
+        (0, _) => changes.added.push((pos, states[b - 1].clone())),
+        (_, 0) => changes.removed.push((pos, states[a - 1].clone())),
+        _ => {
+            let old = &states[a - 1];
+            let new = &states[b - 1];
+            let target = if old.name == new.name {
+                &mut changes.swapped
+            } else {
+                &mut changes.changed
+            };
+            target.push((pos, old.clone(), new.clone()));
+        }
+    }
 }
 
 /// Litematic saves a build relative to its region origin, so a moved save
@@ -261,87 +315,82 @@ fn translation(before: &Scene, after: &Scene) -> [i64; 3] {
 
 fn diff(before: &Scene, after: &Scene) -> Changes {
     let offset = translation(before, after);
-    let min = [
-        before.bounds.min[0]
-            .saturating_add(offset[0])
-            .min(after.bounds.min[0]),
-        before.bounds.min[1]
-            .saturating_add(offset[1])
-            .min(after.bounds.min[1]),
-        before.bounds.min[2]
-            .saturating_add(offset[2])
-            .min(after.bounds.min[2]),
-    ];
-    let max = [
-        before.bounds.max_exclusive[0]
-            .saturating_add(offset[0])
-            .max(after.bounds.max_exclusive[0]),
-        before.bounds.max_exclusive[1]
-            .saturating_add(offset[1])
-            .max(after.bounds.max_exclusive[1]),
-        before.bounds.max_exclusive[2]
-            .saturating_add(offset[2])
-            .max(after.bounds.max_exclusive[2]),
-    ];
-
-    let slices: Vec<Changes> = (min[2]..max[2])
-        .into_par_iter()
-        .map(|z| {
-            let mut changes = Changes::default();
-            let mut before_states = HashMap::new();
-            let mut after_states = HashMap::new();
-            for y in min[1]..max[1] {
-                for x in min[0]..max[0] {
-                    let position = [x, y, z];
-                    let old = block_at(
-                        before,
-                        [
-                            position[0] - offset[0],
-                            position[1] - offset[1],
-                            position[2] - offset[2],
-                        ],
-                    )
-                    .map(|state| intern(&mut before_states, state));
-                    let new =
-                        block_at(after, position).map(|state| intern(&mut after_states, state));
-                    match (old, new) {
-                        (None, None) => {}
-                        (None, Some(new)) => {
-                            changes.non_air += 1;
-                            changes
-                                .added
-                                .push(((x as i32, y as i32, z as i32), new.clone()));
-                        }
-                        (Some(old), None) => {
-                            changes.non_air += 1;
-                            changes
-                                .removed
-                                .push(((x as i32, y as i32, z as i32), old.clone()));
-                        }
-                        (Some(old), Some(new)) => {
-                            changes.non_air += 1;
-                            if old == new {
-                                changes.aligned += 1;
-                            } else {
-                                let position = (x as i32, y as i32, z as i32);
-                                if old.name == new.name {
-                                    changes.swapped.push((position, old.clone(), new.clone()));
-                                } else {
-                                    changes.changed.push((position, old.clone(), new.clone()));
-                                }
-                            }
-                        }
-                    }
+    let split = before.regions.len();
+    let mut ids = HashMap::new();
+    let mut states = Vec::new();
+    let regions: Vec<_> = before
+        .regions
+        .iter()
+        .chain(&after.regions)
+        .enumerate()
+        .map(|(i, region)| {
+            let mut origin = region.origin;
+            if i < split {
+                for axis in 0..3 {
+                    origin[axis] += offset[axis];
                 }
             }
-            changes
+            let ids = region
+                .palette
+                .iter()
+                .map(|state| {
+                    if state.is_air() {
+                        return 0;
+                    }
+                    *ids.entry(state).or_insert_with(|| {
+                        states.push(Arc::new(state.clone()));
+                        states.len()
+                    })
+                })
+                .collect();
+            DiffRegion {
+                origin,
+                region,
+                ids,
+            }
         })
         .collect();
 
     let mut merged = Changes::default();
-    for slice in slices {
-        merged.merge(slice);
-    }
+    sweep(&regions, 0..regions.len(), 2, |zs, in_z| {
+        // Plan contiguous x runs once for all z slices with this coverage.
+        let mut bands = Vec::new();
+        sweep(&regions, in_z.iter().copied(), 1, |ys, in_y| {
+            let mut runs = Vec::new();
+            sweep(&regions, in_y.iter().copied(), 0, |xs, in_x| {
+                let old = in_x.range(..split).next_back().map(|&i| &regions[i]);
+                let new = in_x.range(split..).next_back().map(|&i| &regions[i]);
+                runs.push((xs, old, new));
+            });
+            bands.push((ys, runs));
+        });
+
+        let slab = (0..(zs.end - zs.start) as usize)
+            .into_par_iter()
+            .fold(Changes::default, |mut changes, dz| {
+                let z = zs.start + dz as i64;
+                for (ys, runs) in &bands {
+                    for y in ys.clone() {
+                        for (xs, before, after) in runs {
+                            let old = before.map(|r| r.row(xs.start, y, z));
+                            let new = after.map(|r| r.row(xs.start, y, z));
+                            for (dx, x) in xs.clone().enumerate() {
+                                let a = old.as_ref().map_or(0, |row| row(dx as u64));
+                                let b = new.as_ref().map_or(0, |row| row(dx as u64));
+                                let pos = (x as i32, y as i32, z as i32);
+                                record_change(&mut changes, &states, pos, a, b);
+                            }
+                        }
+                    }
+                }
+                changes
+            })
+            .reduce(Changes::default, |mut left, right| {
+                left.merge(right);
+                left
+            });
+        merged.merge(slab);
+    });
     collapse_swaps(&mut merged);
     merged
 }
@@ -350,50 +399,31 @@ fn diff(before: &Scene, after: &Scene) -> Changes {
 /// palette swap, not thousands of unrelated edits. Keep the same 80% dominance
 /// rule the Nucleation diff used so the category colors retain their meaning.
 fn collapse_swaps(changes: &mut Changes) {
-    let mut totals: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    // Both scenes share one intern table. Compare identities rather than
+    // allocating canonical strings for every changed block.
+    let mut totals: HashMap<_, HashMap<_, usize>> = HashMap::new();
     for (_, old, new) in &changes.changed {
         *totals
-            .entry(old.canonical())
+            .entry(Arc::as_ptr(old))
             .or_default()
-            .entry(new.canonical())
+            .entry(Arc::as_ptr(new))
             .or_default() += 1;
     }
 
     let mut swaps = HashSet::new();
     for (old, targets) in totals {
         let total: usize = targets.values().sum();
-        if let Some((new, count)) = targets
-            .into_iter()
-            .max_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)))
+        if let Some((new, count)) = targets.into_iter().max_by_key(|&(_, count)| count)
             && count * 100 >= total * 80
         {
             swaps.insert((old, new));
         }
     }
 
-    let mut changed = Vec::new();
-    let mut swapped = Vec::new();
-    for (position, old, new) in std::mem::take(&mut changes.changed) {
-        if swaps.contains(&(old.canonical(), new.canonical())) {
-            swapped.push((position, old, new));
-        } else {
-            changed.push((position, old, new));
-        }
-    }
-    changes.changed = changed;
-    changes.swapped = swapped;
-}
-
-fn intern(
-    cache: &mut HashMap<BlockStateKey, Arc<BlockStateKey>>,
-    state: &BlockStateKey,
-) -> Arc<BlockStateKey> {
-    if let Some(interned) = cache.get(state) {
-        return Arc::clone(interned);
-    }
-    let interned = Arc::new(state.clone());
-    cache.insert(state.clone(), Arc::clone(&interned));
-    interned
+    let promoted = changes.changed.extract_if(.., |(_, old, new)| {
+        swaps.contains(&(Arc::as_ptr(old), Arc::as_ptr(new)))
+    });
+    changes.swapped.extend(promoted);
 }
 
 fn open_pack(
@@ -1343,18 +1373,7 @@ mod tests {
         let before = scene(&[([0, 0, 0], "minecraft:stone")]);
         let after = scene(&[([10, 0, -4], "minecraft:stone")]);
         assert_eq!(translation(&before, &after), [10, 0, -4]);
-        assert!(block_at(&before, [0, 0, 0]).is_some());
-        assert!(block_at(&after, [10, 0, -4]).is_some());
         let changes = diff(&before, &after);
-        println!(
-            "added={:?} removed={:?} changed={:?} swapped={:?} aligned={} non_air={}",
-            changes.added,
-            changes.removed,
-            changes.changed,
-            changes.swapped,
-            changes.aligned,
-            changes.non_air
-        );
         assert_eq!(changes.added.len(), 0);
         assert_eq!(changes.removed.len(), 0);
         assert_eq!(changes.aligned, 1);
@@ -1363,31 +1382,77 @@ mod tests {
 
     #[test]
     fn a_later_air_region_shadows_an_earlier_block() {
-        let stone = Region {
-            name: "stone".into(),
-            origin: [0, 0, 0],
-            size: [1, 1, 1],
-            data_version: 0,
-            palette: vec![BlockStateKey::simple("minecraft:stone")],
-            states: PackedIndices::from_values(2, &[0]).unwrap(),
-            block_entities: Vec::new(),
-            entity_count: 0,
-            pending_block_tick_count: 0,
-            pending_fluid_tick_count: 0,
+        let before = scene(&[
+            ([0, 0, 0], "minecraft:stone"),
+            ([1, 0, 0], "minecraft:stone"),
+            ([2, 0, 0], "minecraft:stone"),
+        ]);
+        let mut regions = before.regions.clone();
+        let mut overlay = scene(&[([1, 0, 0], "minecraft:air")]).regions.remove(0);
+        overlay.name = "overlay".into();
+        regions.push(overlay);
+        let after = Scene::new(SceneMetadata::default(), regions, Vec::new()).unwrap();
+
+        let changes = diff(&before, &after);
+        assert_eq!((changes.aligned, changes.non_air), (2, 3));
+        assert_eq!(changes.removed.len(), 1);
+        assert_eq!(changes.removed[0].0, (1, 0, 0));
+    }
+
+    #[test]
+    fn property_only_changes_survive_swap_classification() {
+        let mut before = scene(&[([0; 3], "minecraft:oak_log")]);
+        before.regions[0].palette[1]
+            .properties
+            .insert("axis".into(), "x".into());
+        let mut after = before.clone();
+        after.regions[0].palette[1]
+            .properties
+            .insert("axis".into(), "y".into());
+
+        let changes = diff(&before, &after);
+        assert_eq!(changes.swapped.len(), 1);
+        let (pos, old, new) = &changes.swapped[0];
+        assert_eq!(*pos, (0, 0, 0));
+        assert_eq!(old.properties["axis"], "x");
+        assert_eq!(new.properties["axis"], "y");
+        assert_eq!(changes.support(), 1.0);
+    }
+
+    #[test]
+    fn reordered_palettes_compare_by_state_across_rows_and_slices() {
+        let cells = [
+            ([0, 0, 0], "minecraft:stone"),
+            ([1, 1, 2], "minecraft:dirt"),
+            ([1, 0, 1], "minecraft:stone"),
+        ];
+        let before = scene(&cells);
+        let after = scene(&[cells[1], cells[0], cells[2]]);
+        let changes = diff(&before, &after);
+        assert!(changes.is_empty());
+        assert_eq!((changes.aligned, changes.non_air), (3, 3));
+    }
+
+    #[test]
+    fn translated_sparse_regions_skip_gaps_on_every_axis() {
+        let far = 100_000_000;
+        let positions = [[0; 3], [far, 0, 0], [0, far, 0], [0, 0, far]];
+        let build = |shift: i64, name: &str| {
+            let regions = positions
+                .iter()
+                .enumerate()
+                .map(|(i, pos)| {
+                    let mut region = scene(&[(pos.map(|v| v + shift), name)]).regions.remove(0);
+                    region.name = i.to_string();
+                    region
+                })
+                .collect();
+            Scene::new(SceneMetadata::default(), regions, Vec::new()).unwrap()
         };
-        let air = Region {
-            name: "air".into(),
-            origin: [0, 0, 0],
-            size: [1, 1, 1],
-            data_version: 0,
-            palette: vec![BlockStateKey::simple("minecraft:air")],
-            states: PackedIndices::from_values(2, &[0]).unwrap(),
-            block_entities: Vec::new(),
-            entity_count: 0,
-            pending_block_tick_count: 0,
-            pending_fluid_tick_count: 0,
-        };
-        let scene = Scene::new(SceneMetadata::default(), vec![stone, air], Vec::new()).unwrap();
-        assert!(block_at(&scene, [0, 0, 0]).is_none());
+        let changes = diff(&build(-5, "minecraft:stone"), &build(0, "minecraft:dirt"));
+        assert_eq!(changes.non_air, 4);
+        let swaps: Vec<_> = changes.swapped.iter().map(|pair| pair.0).collect();
+        let expected = positions.map(|[x, y, z]| (x as i32, y as i32, z as i32));
+        assert_eq!(swaps, expected);
     }
 }
