@@ -910,67 +910,24 @@ fn format_stat(
     lines
 }
 
-/// Count cells per palette index over the region's logical bounds.
-fn palette_index_counts(region: &Region) -> Vec<usize> {
-    let palette_len = region.get_palette().len();
-    (0..region.volume())
-        .into_par_iter()
-        .fold(
-            || vec![0usize; palette_len],
-            |mut counts, index| {
-                let (x, y, z) = region.bounds_cell(index);
-                if let Some(palette_index) = region.get_block_index(x, y, z)
-                    && palette_index < counts.len()
-                {
-                    counts[palette_index] += 1;
-                }
-                counts
-            },
-        )
-        .reduce(
-            || vec![0usize; palette_len],
-            |mut a, b| {
-                for (count, other) in a.iter_mut().zip(b) {
-                    *count += other;
-                }
-                a
-            },
-        )
+/// Storage can count a uniform chunk in one operation. Its cached air index
+/// only identifies regular air, so filter cave and void air here as well.
+fn non_air_counts(region: &Region) -> impl Iterator<Item = (&str, usize)> {
+    region
+        .palette_slice()
+        .iter()
+        .zip(region.palette_counts().0)
+        .filter(|(state, count)| *count != 0 && !render::is_air(state))
+        .map(|(state, count)| (state.get_name(), count))
 }
 
 fn format_palette_stat(lines: &mut Vec<String>, loaded: &Loaded, prefix: &str, mode: StatMode) {
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    let regions: Vec<&Region> = std::iter::once(&loaded.schematic.default_region)
+    let mut counts = HashMap::new();
+    for region in std::iter::once(&loaded.schematic.default_region)
         .chain(loaded.schematic.other_regions.values())
-        .collect();
-
-    let region_counts: Vec<HashMap<String, usize>> = regions
-        .par_iter()
-        .map(|region| {
-            let palette = region.get_palette();
-            let names: Vec<(&str, bool)> = palette
-                .iter()
-                .map(|b| (b.get_name(), render::is_air(b)))
-                .collect();
-
-            let palette_counts = palette_index_counts(region);
-
-            let mut local_map: HashMap<String, usize> = HashMap::new();
-            for (idx, &count) in palette_counts.iter().enumerate() {
-                if idx < names.len() {
-                    let (name, is_air) = names[idx];
-                    if !is_air && count > 0 {
-                        *local_map.entry(name.to_string()).or_default() += count;
-                    }
-                }
-            }
-            local_map
-        })
-        .collect();
-
-    for r_map in region_counts {
-        for (name, count) in r_map {
-            *counts.entry(name).or_default() += count;
+    {
+        for (name, count) in non_air_counts(region) {
+            *counts.entry(name).or_insert(0usize) += count;
         }
     }
 
@@ -980,7 +937,7 @@ fn format_palette_stat(lines: &mut Vec<String>, loaded: &Loaded, prefix: &str, m
         return;
     }
 
-    let mut items: Vec<(String, usize)> = counts.into_iter().collect();
+    let mut items: Vec<_> = counts.into_iter().collect();
     items.sort_unstable_by(|(name_a, count_a), (name_b, count_b)| {
         count_b.cmp(count_a).then_with(|| name_a.cmp(name_b))
     });
@@ -1015,26 +972,12 @@ fn format_palette_stat(lines: &mut Vec<String>, loaded: &Loaded, prefix: &str, m
         lines.push(format!("    ... and {remaining} more block types"));
     }
 }
+
 fn count_non_air_blocks_parallel(schematic: &UniversalSchematic) -> usize {
-    let regions: Vec<&Region> = std::iter::once(&schematic.default_region)
-        .chain(schematic.other_regions.values())
-        .collect();
-
-    regions
-        .par_iter()
-        .map(|region| {
-            let palette = region.get_palette();
-            let is_air_flags: Vec<bool> = palette.iter().map(render::is_air).collect();
-
-            let palette_counts = palette_index_counts(region);
-
-            palette_counts
-                .iter()
-                .enumerate()
-                .filter(|(idx, _)| !is_air_flags.get(*idx).copied().unwrap_or(true))
-                .map(|(_, count)| count)
-                .sum::<usize>()
-        })
+    rayon::iter::once(&schematic.default_region)
+        .chain(schematic.other_regions.par_iter().map(|(_, region)| region))
+        .flat_map_iter(non_air_counts)
+        .map(|(_, count)| count)
         .sum()
 }
 
