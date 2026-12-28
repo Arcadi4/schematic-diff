@@ -33,7 +33,7 @@ use crate::render::{Bounds, Camera};
 use crate::terminal::Output;
 use crate::{
     ADDED_COLOR, ADDED_TEXT, CAPTION_TEXT, CHANGED_COLOR, Invocation, REMOVED_COLOR, REMOVED_TEXT,
-    Rendered, SWAPPED_COLOR, StatMode, no_image_reason, report, report_once,
+    Rendered, SWAPPED_COLOR, StatMode, render_if_needed, report,
 };
 
 /// One changed cell. States are interned so a large diff keeps one copy of
@@ -135,10 +135,8 @@ pub fn run(invocation: &Invocation, output: &mut Output, draw_image: bool) -> Re
         None => None,
     };
 
-    let rendered = if invocation.kitty == Some(false) {
-        None
-    } else {
-        match render_scene(
+    let rendered = render_if_needed(invocation, output, draw_image, || {
+        render_scene(
             invocation,
             before,
             after,
@@ -146,20 +144,8 @@ pub fn run(invocation: &Invocation, output: &mut Output, draw_image: bool) -> Re
             pack.as_ref(),
             output,
             stat.len() as u32,
-        ) {
-            Ok(rendered) => Some(rendered),
-            Err(error) => {
-                report(format_args!("{error}"));
-                None
-            }
-        }
-    };
-
-    if let Some(rendered) = &rendered
-        && let Some(path) = &invocation.output
-    {
-        std::fs::write(path, &rendered.png)?;
-    }
+        )
+    })?;
 
     write_heading(output, invocation)?;
     write_details(
@@ -173,16 +159,10 @@ pub fn run(invocation: &Invocation, output: &mut Output, draw_image: bool) -> Re
     )?;
     output.flush()?;
 
-    if let Some(rendered) = &rendered
-        && draw_image
-    {
+    if let Some(rendered) = &rendered {
         let columns = output.screen.columns;
         kitty::write_png(output, &rendered.png, columns, rendered.image_cells)?;
         output.write_all(b"\n".repeat(rendered.image_cells as usize).as_slice())?;
-    }
-
-    if rendered.is_some() && !draw_image {
-        report_once(format_args!("{}", no_image_reason(invocation, output)));
     }
     Ok(())
 }

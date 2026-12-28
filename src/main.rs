@@ -130,7 +130,7 @@ struct Cli {
     /// draw the image even if the terminal is unrecognised
     #[bpaf(switch)]
     kitty: bool,
-    /// never draw the image, print the text summary only
+    /// disable terminal images without disabling --output
     #[bpaf(long("no-kitty"), switch)]
     no_kitty: bool,
     /// also write the composited image as a PNG
@@ -263,44 +263,27 @@ fn run() -> Result<()> {
         )),
         _ => None,
     };
-    let categories = change_categories(changes.as_ref());
 
     let stat = match invocation.stat {
         Some(mode) => format_stat(&before, &after, changes.as_ref(), invocation.standalone, mode),
         None => Vec::new(),
     };
 
-    let rendered = if invocation.kitty == Some(false) {
-        None
-    } else {
-        match render_scene(
+    let rendered = render_if_needed(&invocation, &output, draw_image, || {
+        render_scene(
             &invocation,
             &before,
             &after,
             pack.as_ref(),
-            &categories,
+            &change_categories(changes.as_ref()),
             &output,
             stat.len(),
-        ) {
-            Ok(rendered) => Some(rendered),
-            Err(error) => {
-                report(format_args!("{error}"));
-                None
-            }
-        }
-    };
-
-    if let Some(rendered) = &rendered
-        && let Some(path) = &invocation.output
-    {
-        std::fs::write(path, &rendered.png)?;
-    }
+        )
+    })?;
 
     write_heading(&mut output, &invocation, &before, &after)?;
 
-    if let Some(rendered) = &rendered
-        && draw_image
-    {
+    if let Some(rendered) = &rendered {
         let columns = output.screen.columns;
         // The image is placed over `image_cells` rows without moving the
         // cursor, so the text below starts after those rows.
@@ -318,10 +301,6 @@ fn run() -> Result<()> {
         &stat,
     )?;
     output.flush()?;
-
-    if rendered.is_some() && !draw_image {
-        report_once(format_args!("{}", no_image_reason(&invocation, &output)));
-    }
     Ok(())
 }
 
@@ -329,6 +308,36 @@ fn run() -> Result<()> {
 pub(crate) struct Rendered {
     png: Vec<u8>,
     image_cells: u32,
+}
+
+/// Only keep a PNG for terminal delivery. A file destination is independent
+/// of terminal support and of the user's --no-kitty preference.
+fn render_if_needed(
+    invocation: &Invocation,
+    output: &Output,
+    draw_image: bool,
+    render: impl FnOnce() -> Result<Rendered>,
+) -> Result<Option<Rendered>> {
+    if !draw_image && invocation.output.is_none() {
+        if invocation.kitty != Some(false) {
+            report_once(format_args!("{}", no_image_reason(invocation, output)));
+        }
+        return Ok(None);
+    }
+    let rendered = match render() {
+        Ok(rendered) => rendered,
+        Err(error) => {
+            report(format_args!("{error}"));
+            return Ok(None);
+        }
+    };
+    if let Some(path) = &invocation.output {
+        std::fs::write(path, &rendered.png)?;
+        if !draw_image && invocation.kitty != Some(false) {
+            report_once(format_args!("{}", no_image_reason(invocation, output)));
+        }
+    }
+    Ok(draw_image.then_some(rendered))
 }
 
 fn render_scene(
